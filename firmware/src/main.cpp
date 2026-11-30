@@ -29,6 +29,8 @@
 #include <esp_partition.h>
 #include <esp_psram.h>
 #include <esp_task_wdt.h>
+#include <esp_freertos_hooks.h>
+#include <esp_timer.h>
 #include <esp_mac.h>
 #include <esp_wifi.h>
 #include <mbedtls/sha256.h>
@@ -1093,6 +1095,91 @@ static bool allowed() {
 static void ok() { server.send(200, "text/plain", "ok"); }
 
 // Timings averaged since the last call: where a frame's time goes, and how much of the screen is being sent.
+
+// ---- performance panel ----
+// What the settings page's Performance section shows: memory, how busy each processor core is, and why the radar last
+// restarted. The restart history lives in flash (NVS), so it survives the very restarts it records.
+//  - Core load comes from the idle tasks. Each core's idle task calls a hook over and over; while the hook is being called
+//    back to back the core has nothing else to do. A longer gap means something else was running, so only short gaps
+//    count as idle time. It is an estimate, good to a few per cent, and it costs almost nothing.
+struct PerfIdle { volatile uint64_t idle_us; volatile int64_t last_us; };
+static PerfIdle perf_idle[2];
+static bool perf_idle_hook(PerfIdle *p) {
+  int64_t now = esp_timer_get_time();
+  int64_t gap = now - p->last_us;
+  if (p->last_us && gap < 1500) p->idle_us = p->idle_us + (uint64_t)gap;
+  p->last_us = now;
+  return false;                                          // false: do not ask for the processor to be kept awake
+}
+static bool perf_idle0() { return perf_idle_hook(&perf_idle[0]); }
+static bool perf_idle1() { return perf_idle_hook(&perf_idle[1]); }
+
+struct ResetRecord { uint8_t reason; uint8_t ok; uint16_t pad; uint32_t boot_no; uint32_t prev_run_min; };
+static const int RESET_KEEP = 10;
+static struct { uint32_t magic, boots; uint32_t last_run_min; ResetRecord rec[RESET_KEEP]; } perf_store;   // rec[0] is the newest
+static const uint32_t PERF_MAGIC = 0x52503031;
+static uint32_t perf_saved_min = 0;
+
+static void perfSave() {
+  Preferences p;
+  if (p.begin("rmperf", false)) { p.putBytes("store", &perf_store, sizeof perf_store); p.end(); }
+}
+
+static void perfBoot() {
+  esp_register_freertos_idle_hook_for_cpu(perf_idle0, 0);
+  esp_register_freertos_idle_hook_for_cpu(perf_idle1, 1);
+  Preferences p;
+  bool have = p.begin("rmperf", true) && p.getBytes("store", &perf_store, sizeof perf_store) == sizeof perf_store && perf_store.magic == PERF_MAGIC;
+  p.end();
+  if (!have) { memset(&perf_store, 0, sizeof perf_store); perf_store.magic = PERF_MAGIC; }
+  perf_store.boots++;
+  memmove(&perf_store.rec[1], &perf_store.rec[0], sizeof(ResetRecord) * (RESET_KEEP - 1));
+  perf_store.rec[0] = ResetRecord{(uint8_t)esp_reset_reason(), 1, 0, perf_store.boots, perf_store.last_run_min};   // how long the run before this one lasted
+  perf_store.last_run_min = 0;
+  perfSave();
+}
+
+// Called once a second from the main loop: remember how long this run has lasted, every five minutes.
+static void perfTick(uint32_t now_ms) {
+  uint32_t min = now_ms / 60000UL;
+  if (min >= perf_saved_min + 5) { perf_saved_min = min; perf_store.last_run_min = min; perfSave(); }
+}
+
+static void hPerformance() {
+  static int64_t then_us = 0;
+  static uint64_t idle_then[2] = {0, 0};
+  static int load[2] = {-1, -1};
+  int64_t now_us = esp_timer_get_time();
+  if (then_us && now_us - then_us > 500000) {          // work out the load since the last look (at most twice a second)
+    for (int c = 0; c < 2; c++) {
+      uint64_t idle = perf_idle[c].idle_us;
+      int64_t used = 100 - (int64_t)((idle - idle_then[c]) * 100 / (uint64_t)(now_us - then_us));
+      load[c] = used < 0 ? 0 : used > 100 ? 100 : (int)used;
+      idle_then[c] = idle;
+    }
+    then_us = now_us;
+  } else if (!then_us) { then_us = now_us; idle_then[0] = perf_idle[0].idle_us; idle_then[1] = perf_idle[1].idle_us; }
+  multi_heap_info_t in = {}, ps = {};
+  heap_caps_get_info(&in, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (psramOk()) heap_caps_get_info(&ps, MALLOC_CAP_SPIRAM);
+  String j = "{\"cpu_mhz\":" + String(getCpuFrequencyMhz()) + ",\"cpu0\":" + String(load[0]) + ",\"cpu1\":" + String(load[1]);
+  j += ",\"ram_total\":" + String((unsigned)(in.total_free_bytes + in.total_allocated_bytes)) + ",\"ram_free\":" + String((unsigned)in.total_free_bytes);
+  j += ",\"ram_min_free\":" + String((unsigned)in.minimum_free_bytes) + ",\"ram_largest\":" + String((unsigned)in.largest_free_block);
+  j += ",\"psram\":" + String(psramOk() ? "true" : "false") + ",\"psram_total\":" + String((unsigned)(ps.total_free_bytes + ps.total_allocated_bytes));
+  j += ",\"psram_free\":" + String((unsigned)ps.total_free_bytes) + ",\"psram_min_free\":" + String((unsigned)ps.minimum_free_bytes) + ",\"psram_largest\":" + String((unsigned)ps.largest_free_block);
+  j += ",\"uptime_s\":" + String(millis() / 1000UL) + ",\"boots\":" + String(perf_store.boots) + ",\"fps\":" + String(fps) + ",\"rssi\":" + String(WiFi.RSSI());
+  j += ",\"resets\":[";
+  for (int i = 0; i < RESET_KEEP; i++) {
+    const ResetRecord &r = perf_store.rec[i];
+    if (!r.ok) break;
+    if (i) j += ",";
+    j += "{\"reason\":" + String(r.reason) + ",\"boot\":" + String(r.boot_no) + ",\"prev_min\":" + String(r.prev_run_min) + "}";
+  }
+  j += "]}";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", j);
+}
+
 static void hPerf() {
   uint32_t n = perf_frames ? perf_frames : 1;
   String j = String("{\"frames\":") + String(perf_frames) + ",\"draw_us\":" + String(perf_draw_us / n) + ",\"wait_us\":" + String(perf_wait_us / n) + ",\"diff_us\":" + String(perf_diff_us / n) +
@@ -1276,6 +1363,7 @@ static void hReboot() {
 static void hUi() { server.send_P(200, "text/html", ADMIN_HTML); }
 
 void setup() {
+  perfBoot();
   running_p = esp_ota_get_running_partition();
   other_p = esp_ota_get_next_update_partition(NULL);
   if (other_p && other_p->address == running_p->address) other_p = nullptr;
@@ -1372,6 +1460,7 @@ void setup() {
   server.on("/api/reboot", HTTP_POST, KEYED(hReboot));
   server.on("/reboot", KEYED(hReboot));
   server.on("/perf", hPerf);
+  server.on("/api/performance", hPerformance);
   server.on("/psramtest", KEYED(hPsramTest));
   server.on("/tlstest", KEYED(hTlsTest));
   server.on("/stay", KEYED(hStay));
@@ -1418,6 +1507,7 @@ void loop() {
     const esp_partition_t *bp = esp_ota_get_boot_partition();
     armed_for_trial = !is_confirmed && bp && bp->address == running_p->address;
     saveConfigIfDue();
+    perfTick(now);
     applyBacklight();                                                                 // night falls, or ends
   }
   // Unconfirmed and left alone: go back to the other firmware. Not while armed for another trial start, though: the

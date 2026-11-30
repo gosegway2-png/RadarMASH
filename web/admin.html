@@ -30,6 +30,10 @@
   #pick .zoom button { width:30px; padding:2px 0; background:#fff; color:#111; border-color:#999; }
   #pick .credit { position:absolute; right:0; bottom:0; padding:1px 5px; font-size:11px; background:rgba(255,255,255,.75); color:#222; }
   #pick .credit a { color:inherit; }
+  .meter { flex:1 1 12em; height:10px; background:var(--bg); border:1px solid var(--line); border-radius:6px; overflow:hidden; }
+  .meter i { display:block; height:100%; background:var(--accent); width:0; transition:width .4s; } .meter i.hot { background:#d98a00; } .meter i.red { background:#d33; }
+  #perf summary { cursor:pointer; color:var(--dim); } #perf table { border-collapse:collapse; margin:6px 0 0; font-size:13px; width:100%; }
+  #perf td, #perf th { text-align:left; padding:3px 10px 3px 0; border-bottom:1px solid var(--line); } #perf .bad { color:#d33; font-weight:600; }
   [hidden] { display:none !important; } code { font-size:13px; word-break:break-all; }
   #saved { float:right; color:var(--accent); opacity:0; transition:opacity .3s; } #saved.on { opacity:1; }
 </style>
@@ -111,6 +115,16 @@
     <p class="hint">Leave this on. Turn it off only if you point the radar at your own server with a home-made certificate.</p>
     <div class="row"><span>Update</span><input type="file" id="fwfile" accept=".bin"><button id="fwgo">Upload firmware</button></div>
     <p class="hint" id="fwmsg"></p>
+    <details id="perf">
+      <summary>Performance</summary>
+      <div class="row"><span>Core 0</span><div class="meter"><i id="p-c0"></i></div><small id="p-c0t"></small></div>
+      <div class="row"><span>Core 1</span><div class="meter"><i id="p-c1"></i></div><small id="p-c1t"></small></div>
+      <div class="row"><span>Internal RAM</span><div class="meter"><i id="p-ram"></i></div><small id="p-ramt"></small></div>
+      <div class="row"><span>External RAM</span><div class="meter"><i id="p-ps"></i></div><small id="p-pst"></small></div>
+      <div class="row"><span>Running</span><small id="p-run"></small></div>
+      <p class="hint">Core load is an estimate. "Largest block" is the biggest single piece of internal RAM that can still be handed out: when it gets small, the RAM is fragmented even if plenty is free in total. "Lowest free" is the least free since the radar started.</p>
+      <table><thead><tr><th>Start</th><th>Reason</th><th>Previous run lasted</th></tr></thead><tbody id="p-resets"></tbody></table>
+    </details>
     <div class="row"><span>Restart</span><button data-post="/api/reboot" data-confirm="Restart the radar?">Restart</button></div>
     <p class="hint" id="bootnote"></p>
   </section>
@@ -296,6 +310,29 @@ async function status() {
     if (s.range_km && document.activeElement !== $('[data-k="range_km"]')) $('[data-k="range_km"]').value = String(s.range_km);
   } catch (e) { $('#status').textContent = 'not reachable'; }
 }
+
+const RESET_WHY = {1:'Power on',2:'Reset pin',3:'Restarted by software',4:'Crash (panic)',5:'Interrupt watchdog',6:'Task watchdog',7:'Other watchdog',8:'Deep sleep wake',9:'Brown-out (power dipped)',10:'SDIO',11:'USB',12:'JTAG',13:'eFuse',14:'Power glitch',15:'CPU lock-up'};
+const kb = n => (n / 1024).toFixed(n < 10240 ? 1 : 0) + ' KiB', mb = n => (n / 1048576).toFixed(1) + ' MB';
+function meter(id, pct) { const e = $(id); e.style.width = Math.max(0, Math.min(100, pct)) + '%'; e.className = pct >= 90 ? 'red' : pct >= 75 ? 'hot' : ''; }
+function dur(min) { return min < 1 ? 'under a minute' : min < 120 ? min + ' min' : (min / 60).toFixed(1) + ' hours'; }
+async function perf() {
+  if (!$('#perf').open) return;
+  try {
+    const p = await (await ask('/api/performance')).json();
+    if (p.cpu0 >= 0) { meter('#p-c0', p.cpu0); $('#p-c0t').textContent = p.cpu0 + '% busy'; meter('#p-c1', p.cpu1); $('#p-c1t').textContent = p.cpu1 + '% busy'; }
+    else { $('#p-c0t').textContent = $('#p-c1t').textContent = 'measuring…'; }
+    const used = p.ram_total - p.ram_free;
+    meter('#p-ram', used * 100 / p.ram_total);
+    $('#p-ramt').textContent = kb(used) + ' used, ' + kb(p.ram_free) + ' free · largest block ' + kb(p.ram_largest) + ' · lowest free ' + kb(p.ram_min_free);
+    if (p.psram) { const u = p.psram_total - p.psram_free; meter('#p-ps', u * 100 / p.psram_total); $('#p-pst').textContent = mb(u) + ' used of ' + mb(p.psram_total) + ' · largest block ' + mb(p.psram_largest) + ' · lowest free ' + mb(p.psram_min_free); }
+    else { meter('#p-ps', 0); $('#p-pst').textContent = 'not found'; }
+    $('#p-run').textContent = 'up ' + dur(Math.floor(p.uptime_s / 60)) + ' · ' + p.cpu_mhz + ' MHz · ' + p.fps + ' frames a second · Wi-Fi ' + p.rssi + ' dBm · start number ' + p.boots;
+    $('#p-resets').innerHTML = p.resets.map(r => '<tr><td>#' + r.boot + '</td><td class="' + ([4, 5, 6, 7, 9, 15].includes(r.reason) ? 'bad' : '') + '">' + (RESET_WHY[r.reason] || 'Unknown (' + r.reason + ')') +
+      '</td><td>' + (r.boot === 1 ? '' : dur(r.prev_min)) + '</td></tr>').join('');
+  } catch (e) {}
+}
+$('#perf').addEventListener('toggle', perf);
+setInterval(perf, 3000);
 (async () => { await fonts(); await load(); build(); pickSetup(); fill(); status(); setInterval(status, 3000); })();
 </script>
 </html>
