@@ -1,0 +1,13 @@
+# Builds the firmware image on every push to a branch other than main, so a build can be downloaded without a pull request.
+name: Branch build
+
+on:
+  push:
+    branches-ignore: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    uses: ./.github/workflows/firmware.yml
