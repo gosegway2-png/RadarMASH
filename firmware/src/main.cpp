@@ -283,7 +283,14 @@ static RouteEntry *findRoute(const char *cs) {
 // so a feed or map server is who it says it is. Plain http:// addresses, for a server on the home network, are allowed.
 static bool verify_certs = true;
 static WiFiClient plain_client;
+// Arduino core 3.x has no useBuiltinCACertBundle(); hand it the certificate bundle that ESP-IDF embeds in the image.
+#if ESP_ARDUINO_VERSION_MAJOR < 4
+extern const uint8_t rootca_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t rootca_crt_bundle_end[] asm("_binary_x509_crt_bundle_end");
+static void secure(WiFiClientSecure &c) { if (verify_certs) c.setCACertBundle(rootca_crt_bundle_start, rootca_crt_bundle_end - rootca_crt_bundle_start); else c.setInsecure(); }
+#else
 static void secure(WiFiClientSecure &c) { if (verify_certs) c.useBuiltinCACertBundle(); else c.setInsecure(); }
+#endif
 
 static bool httpsGet(const String &url, String &body) {
   WiFiClientSecure client;
